@@ -6,11 +6,11 @@
 
   O QUE FAZ
   Enquanto o Labirinto (G6) e o modulo ativo, as placas dos OUTROS grupos mostram
-  esta tela. No inicio da vez do G6, o labirinto publica as 3 posicoes das bombas
+  esta tela. No inicio da vez do G6, o labirinto publica as 4 posicoes das bombas
   em jogo/modulo/6/dica; a central sorteia uma placa para cada posicao e repassa
   em jogo/modulo/<ID_DA_PLACA>/dica/6. A placa que recebe exibe a posicao
   (ex.: "BOMBA EM: B4") para o jogador avisar quem esta no labirinto.
-  Uma mesma placa pode receber mais de uma posicao; a tela guarda e mostra ate 3.
+  Uma mesma placa pode receber mais de uma posicao; a tela guarda e mostra ate 4.
 
   COMO INTEGRAR
   1. Este arquivo e um TRECHO de codigo: cole o bloco "if" inteiro dentro do loop()
@@ -43,7 +43,7 @@
 // TODO: confirmar o nome da variavel do modulo ativo no super codigo
 if (moduloAtivoAtual == 6) {
   // estado da tela de dicas, mantido entre as voltas do loop
-  static char dicasG6[3][8];
+  static char dicasG6[4][8];
   static int qtdDicasG6 = 0;
   static char serialDicasG6[8] = "";
   static unsigned long ultimaExecucaoG6 = 0;
@@ -79,7 +79,7 @@ if (moduloAtivoAtual == 6) {
       if (strcmp(dicasG6[i], posG6) == 0) repetidaG6 = true;
 
     // guarda a nova posicao se for valida, inedita e ainda houver espaco
-    if (n > 0 && !repetidaG6 && qtdDicasG6 < 3) {
+    if (n > 0 && !repetidaG6 && qtdDicasG6 < 4) {
       strcpy(dicasG6[qtdDicasG6++], posG6);
       redesenharG6 = true;
     }
@@ -114,10 +114,10 @@ if (moduloAtivoAtual == 6) {
       tft.setTextColor(TFT_YELLOW, TFT_BLACK);
       tft.drawString(qtdDicasG6 == 1 ? "BOMBA EM:" : "BOMBAS EM:", 120, 40);
 
-      // monta uma linha com as posicoes separadas por dois espacos, sem estourar o buffer
+      // monta uma linha com as posicoes (um espaco entre elas quando sao 4, para caber), sem estourar o buffer
       char linhaG6[32] = "";
       for (int i = 0; i < qtdDicasG6; i++) {
-        if (i > 0) strncat(linhaG6, "  ", sizeof(linhaG6) - strlen(linhaG6) - 1);
+        if (i > 0) strncat(linhaG6, qtdDicasG6 >= 4 ? " " : "  ", sizeof(linhaG6) - strlen(linhaG6) - 1);
         strncat(linhaG6, dicasG6[i], sizeof(linhaG6) - strlen(linhaG6) - 1);
       }
 
