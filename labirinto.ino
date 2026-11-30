@@ -5,12 +5,16 @@
   Dependencias: WiFi, PubSubClient (MQTT), TFT_eSPI, Adafruit_MPU6050, Adafruit_Sensor.
 
   Funcionamento:
-  - Gera um labirinto aleatorio 8x7 com 3 bombas invisiveis e exatamente um caminho seguro.
+  - Gera um labirinto aleatorio 8x7 com 4 bombas invisiveis e exatamente um caminho seguro.
   - O jogador inclina a placa para levar a bola de A1 ate a celula verde (G8).
-  - Encostar na parede volta ao inicio; pisar em bomba envia ERROR (strike) para a central.
+  - A bola para ao encostar na parede; pisar em bomba envia ERROR (strike) e volta ao inicio.
   - Chegar ao objetivo acende o LED de status e envia SOLVED.
   - Comunica com a central via MQTT (protocolo RFC 001): presenca, estado da partida,
     modulo ativo e envio das posicoes das bombas como dicas para outros modulos.
+  - Detecta a central sozinho: se ela responder, aguarda a vez do modulo; se nao houver
+    central (ou ela cair), joga de forma independente. FORCAR_INDEPENDENTE obriga o
+    jogo independente.
+  - As configuracoes de jogabilidade ficam no bloco logo abaixo dos includes.
 */
 
 // bibliotecas de rede, display, sensor e matematica
@@ -22,6 +26,40 @@
 #include <Adafruit_Sensor.h>
 #include <math.h>
 #include <string.h>
+
+// =====================================================
+// configuracoes de jogabilidade (ajuste aqui)
+// =====================================================
+
+// true obriga o jogo independente (sem central), mesmo que exista uma central na rede
+const bool FORCAR_INDEPENDENTE = false;
+
+// exibe as bombas na tela para depuracao
+const bool DEBUG_BOMBAS = false;
+
+// quantidade de bombas invisiveis (cada uma cria um caminho alternativo e uma dica)
+const int NUM_BOMBAS = 4;
+
+// encostar na parede: false para a bola e desliza; true volta ao inicio
+const bool PAREDE_REINICIA = false;
+
+// raio da bola em pixels
+const int R = 3;
+
+// controle: a inclinacao (m/s^2) vezes GANHO define a velocidade alvo da bola (px/s)
+const float GANHO = 25.0;
+// rapidez com que a velocidade real alcanca a alvo (menor deixa a bola mais escorregadia)
+const float RESPOSTA = 8.0;
+// inclinacoes menores que isso (m/s^2) sao ignoradas
+const float ZONA_MORTA = 0.3;
+// velocidade maxima da bola em px/s
+const float VELOCIDADE_MAX = 90.0;
+// sentido dos eixos do sensor em relacao a tela (-1 inverte)
+const float SINAL_X = -1.0;
+const float SINAL_Y = -1.0;
+
+// assistencia de curva em px/s (0 desliga; valores altos puxam a bola para aberturas vizinhas)
+const float ASSISTENCIA = 0.0;
 
 // instancias do display e do sensor de movimento
 TFT_eSPI tela = TFT_eSPI();
@@ -39,9 +77,31 @@ const int LED_VITORIA_PIN = 13;
 bool moduloResolvido = false;
 int strikes = 0;
 
-// modo de teste: ignora a central e permite gerar labirinto novo pelo botao GPIO35
-const bool MODO_TESTE = false;
+// no modo independente, o botao GPIO35 gera um labirinto novo
 const int BTN_NOVO_LABIRINTO = 35;
+
+// modo de operacao: detectando a central, seguindo a central ou jogando sozinho
+enum ModoRede { DETECTANDO, CENTRAL, INDEPENDENTE };
+ModoRede modo = DETECTANDO;
+
+// tempos da deteccao da central (ms)
+const unsigned long JANELA_RETIDAS_MS = 700;      // mensagens logo apos conectar sao retidas, nao provam presenca
+const unsigned long ESCUTA_MS = 2500;             // escuta jogo/tempo (1 por segundo durante a partida)
+const unsigned long ESPERA_RESPOSTA_MS = 3000;    // espera a central responder ao OFFLINE/ONLINE
+const unsigned long SEM_CENTRAL_MS = 5000;        // partida sem jogo/tempo ou broker fora por esse tempo: central perdida
+const unsigned long INTERVALO_SONDAGEM_MS = 20000; // reconfirma a central enquanto espera fora da partida
+
+// estado da deteccao: etapa 0 nenhuma, 1 escutando, 2 aguardando resposta
+int etapaSondagem = 0;
+unsigned long etapaDesde = 0;
+unsigned long conectadoEm = 0;
+unsigned long desconectadoDesde = 0;
+unsigned long ultimaMsgCentral = 0;
+bool novaMsgCentral = false;
+
+// ultimo estado anunciado pela central, guardado mesmo fora do modo central
+char estadoCentral[10] = "";
+int ativoCentral = 0;
 
 // identificacao do grupo usada nos topicos MQTT
 #define MODULO_ID  "6"
@@ -76,9 +136,6 @@ bool novaPartida = false;
 bool precisaRedesenhar = true;
 unsigned long ultimaTentativaMqtt = 0;
 
-// exibe as bombas na tela para depuracao
-const bool DEBUG_BOMBAS = false;
-
 // grade do labirinto: 8 colunas (1-8) e 7 linhas (A-G)
 const int COLUNAS = 8;
 const int LINHAS = 7;
@@ -92,9 +149,6 @@ const int BASE = 134;
 // tamanho de cada celula em pixels
 const float CEL_W = (float)(DIR - ESQ) / COLUNAS;
 const float CEL_H = (float)(BASE - TOPO) / LINHAS;
-
-// raio da bola em pixels
-const int R = 3;
 
 // celula objetivo fixa no canto inferior direito
 const int OBJ_COL = COLUNAS - 1;
@@ -112,20 +166,6 @@ float bolaX = 0, bolaY = 0;
 float velX = 0, velY = 0;
 float refX = 0, refY = 0;
 float filtroX = 0, filtroY = 0;
-
-// parametros de controle: a inclinacao define a velocidade alvo da bola
-const float GANHO = 25.0;
-const float RESPOSTA = 8.0;
-const float ZONA_MORTA = 0.3;
-const float VELOCIDADE_MAX = 90.0;
-const float SINAL_X = -1.0;
-const float SINAL_Y = -1.0;
-
-// encostar na parede faz a bola voltar ao inicio
-const bool PAREDE_REINICIA = true;
-
-// velocidade da assistencia de curva em px/s
-const float ASSISTENCIA = 60.0;
 
 // inclinacao atual, usada pela assistencia de curva
 float intencaoX = 0, intencaoY = 0;
@@ -159,7 +199,7 @@ bool vOcupada[LINHAS][COLUNAS + 1] = {};
 
 // publica SOLVED/ERROR; no modo de teste usa um topico ignorado pela central
 void publicarEvento(const char* evento) {
-  if (MODO_TESTE) client.publish("jogo/modulo/" MODULO_ID "/teste", evento);
+  if (modo != CENTRAL) client.publish("jogo/modulo/" MODULO_ID "/teste", evento);
   else            client.publish("jogo/modulo/" MODULO_ID "/evento", evento);
 }
 
@@ -169,7 +209,6 @@ struct Bomba {
 };
 
 // lista de bombas e matriz de consulta rapida por celula
-const int NUM_BOMBAS = 3;
 Bomba bombas[NUM_BOMBAS];
 bool matrizBombas[LINHAS][COLUNAS] = {false};
 
@@ -662,6 +701,62 @@ bool moverBola(float deslocX, float deslocY, float dt) {
 enum Tela { T_NENHUMA, T_ESPERA, T_LABIRINTO, T_VITORIA, T_DERROTA };
 Tela telaAtual = T_NENHUMA;
 
+// letreiro da dica: faixa de uma linha que rola o texto quando ele nao cabe na largura da tela
+TFT_eSprite letreiro = TFT_eSprite(&tela);
+const int LETREIRO_ALTURA = 9;
+const unsigned long LETREIRO_INTERVALO = 30;
+bool letreiroCriado = false;
+bool letreiroRola = false;
+int letreiroX = 0;
+int letreiroY = 0;
+unsigned long letreiroUltimoPasso = 0;
+
+// desenha a dica no letreiro: centralizada se couber, deslocada em letreiroX se precisar rolar
+void desenharLetreiro() {
+  if (grupoOrigemDica == 0) return;
+  char texto[80];
+  snprintf(texto, sizeof(texto), "Dica de G%d: %s", grupoOrigemDica, conteudoDica);
+
+  // sem memoria para o sprite: escreve direto na tela, sem rolagem
+  if (!letreiroCriado) {
+    letreiroRola = false;
+    tela.setTextDatum(TL_DATUM);
+    tela.setTextSize(1);
+    tela.setTextColor(TFT_CYAN, COR_FUNDO);
+    tela.drawString(texto, 2, letreiroY + 1);
+    return;
+  }
+
+  // monta o quadro no sprite e envia de uma vez, evitando piscar
+  letreiro.fillSprite(COR_FUNDO);
+  letreiro.setTextDatum(TL_DATUM);
+  letreiro.setTextSize(1);
+  letreiro.setTextColor(TFT_CYAN, COR_FUNDO);
+  int largura = letreiro.textWidth(texto);
+  letreiroRola = largura > W - 4;
+  if (!letreiroRola) {
+    letreiro.drawString(texto, (W - largura) / 2, 1);
+  } else {
+    // desenha o texto duas vezes, separadas por 30 px, para a rolagem ser continua
+    int ciclo = largura + 30;
+    int x = -(letreiroX % ciclo);
+    letreiro.drawString(texto, x, 1);
+    letreiro.drawString(texto, x + ciclo, 1);
+  }
+  letreiro.pushSprite(0, letreiroY);
+}
+
+// avanca o letreiro 1 px a cada LETREIRO_INTERVALO ms nas telas em que a dica aparece
+void atualizarLetreiro() {
+  bool visivel = grupoOrigemDica != 0 &&
+                 (telaAtual == T_ESPERA || (telaAtual == T_LABIRINTO && moduloResolvido));
+  if (!visivel || !letreiroRola) return;
+  if (millis() - letreiroUltimoPasso < LETREIRO_INTERVALO) return;
+  letreiroUltimoPasso = millis();
+  letreiroX++;
+  desenharLetreiro();
+}
+
 // tela de espera com titulo, mensagem, serial, conexao e ultima dica
 void desenharEspera(const char* mensagem) {
   tela.fillScreen(COR_FUNDO);
@@ -685,13 +780,10 @@ void desenharEspera(const char* mensagem) {
   else if (!client.connected())           { tela.setTextColor(TFT_RED, COR_FUNDO);   tela.drawString("Sem conexao com a central", W / 2, 104); }
   else                                    { tela.setTextColor(TFT_GREEN, COR_FUNDO); tela.drawString("Conectado a central", W / 2, 104); }
 
-  // ultima dica recebida, se houver
-  if (grupoOrigemDica != 0) {
-    char linha[48];
-    snprintf(linha, sizeof(linha), "Dica de G%d: %.30s", grupoOrigemDica, conteudoDica);
-    tela.setTextColor(TFT_CYAN, COR_FUNDO);
-    tela.drawString(linha, W / 2, 124);
-  }
+  // ultima dica recebida, se houver, no letreiro da parte de baixo
+  letreiroX = 0;
+  letreiroY = 119;
+  desenharLetreiro();
 }
 
 // tela final da partida (vitoria ou derrota)
@@ -709,13 +801,9 @@ void desenharFim(bool vitoria) {
 // mostra a ultima dica na faixa superior, no lugar dos numeros das colunas
 void desenharDicaNoTopo() {
   if (grupoOrigemDica == 0) return;
-  char linha[48];
-  snprintf(linha, sizeof(linha), "Dica G%d: %.30s", grupoOrigemDica, conteudoDica);
-  tela.fillRect(0, 0, W, TOPO - 1, COR_FUNDO);
-  tela.setTextDatum(TL_DATUM);
-  tela.setTextSize(1);
-  tela.setTextColor(TFT_CYAN, COR_FUNDO);
-  tela.drawString(linha, 2, 0);
+  letreiroX = 0;
+  letreiroY = 0;
+  desenharLetreiro();
 }
 
 // recebe mensagens MQTT; apenas atualiza variaveis, a tela e tratada no loop
@@ -729,11 +817,26 @@ void callbackMqtt(char* topic, byte* payload, unsigned int length) {
   }
   Serial.printf("[MQTT] %s = %s\n", topic, msg);
 
-  // no modo de teste ignora o controle de partida da central
-  if (MODO_TESTE && (strcmp(topic, "jogo/estado") == 0 || strcmp(topic, "jogo/modulo/ativo") == 0)) {
-    Serial.println("        (ignorado: MODO_TESTE)");
-    return;
+  // mensagem da central fora da janela de retidas: prova que ela esta ligada
+  bool topicoCentral = strcmp(topic, "jogo/tempo") == 0 || strcmp(topic, "jogo/modulos") == 0 ||
+                       strcmp(topic, "jogo/estado") == 0 || strcmp(topic, "jogo/modulo/ativo") == 0 ||
+                       strcmp(topic, "jogo/serial") == 0;
+  if (topicoCentral && millis() - conectadoEm > JANELA_RETIDAS_MS) {
+    ultimaMsgCentral = millis();
+    novaMsgCentral = true;
   }
+  if (strcmp(topic, "jogo/tempo") == 0 || strcmp(topic, "jogo/modulos") == 0) return;
+
+  // guarda o estado e o modulo ativo para aplicar quando entrar no modo central
+  if (strcmp(topic, "jogo/estado") == 0) {
+    strncpy(estadoCentral, msg, sizeof(estadoCentral) - 1);
+    estadoCentral[sizeof(estadoCentral) - 1] = '\0';
+  } else if (strcmp(topic, "jogo/modulo/ativo") == 0) {
+    ativoCentral = atoi(msg);
+  }
+
+  // fora do modo central, o controle de partida nao e aplicado
+  if (modo != CENTRAL && (strcmp(topic, "jogo/estado") == 0 || strcmp(topic, "jogo/modulo/ativo") == 0)) return;
 
   // estado global da partida
   if (strcmp(topic, "jogo/estado") == 0) {
@@ -780,13 +883,93 @@ bool conectarMqtt() {
     Serial.printf("[MQTT] falha ao conectar (rc=%d)\n", client.state());
     return false;
   }
-  client.publish("jogo/modulo/" MODULO_ID "/status", "ONLINE", true);
+  // independente obrigatorio: fica OFFLINE para a central nao incluir o modulo na partida
+  client.publish("jogo/modulo/" MODULO_ID "/status", FORCAR_INDEPENDENTE ? "OFFLINE" : "ONLINE", true);
   client.subscribe("jogo/estado");
   client.subscribe("jogo/serial");
   client.subscribe("jogo/modulo/ativo");
   client.subscribe("jogo/modulo/" MODULO_ID "/dica/+");
-  Serial.println("[MQTT] conectado e ONLINE");
+  client.subscribe("jogo/tempo");
+  client.subscribe("jogo/modulos");
+
+  // reinicia a deteccao: primeiro escuta, depois sonda se nada chegar
+  conectadoEm = millis();
+  etapaSondagem = 1;
+  etapaDesde = conectadoEm;
+  novaMsgCentral = false;
+  Serial.println("[MQTT] conectado");
   return true;
+}
+
+// passa a jogar sozinho: comeca uma partida local imediatamente
+void entrarModoIndependente() {
+  modo = INDEPENDENTE;
+  jogoRodando = true; minhaVez = true; resultadoFinal = 0;
+  novaPartida = true;
+  Serial.println("*** modo INDEPENDENTE: jogando sem central ***");
+}
+
+// passa a seguir a central, aplicando o ultimo estado e modulo ativo anunciados
+void entrarModoCentral() {
+  modo = CENTRAL;
+  jogoRodando = false; resultadoFinal = 0;
+  moduloResolvido = false;
+  digitalWrite(LED_VITORIA_PIN, LOW);
+  minhaVez = (ativoCentral == MODULO_NUM);
+  if (strcmp(estadoCentral, "START") == 0)        { jogoRodando = true; novaPartida = true; }
+  else if (strcmp(estadoCentral, "VICTORY") == 0) resultadoFinal = 1;
+  else if (strcmp(estadoCentral, "DEFEAT") == 0)  resultadoFinal = 2;
+  telaAtual = T_NENHUMA;
+  precisaRedesenhar = true;
+  Serial.println("*** modo CENTRAL: aguardando a vez do modulo ***");
+}
+
+// decide entre central e independente conforme as mensagens recebidas
+void gerenciarCentral() {
+  if (FORCAR_INDEPENDENTE) return;
+  unsigned long agora = millis();
+  bool conectado = (WiFi.status() == WL_CONNECTED) && client.connected();
+
+  // sem broker por SEM_CENTRAL_MS: nao ha como seguir a central, joga sozinho
+  if (!conectado) {
+    if (desconectadoDesde == 0) desconectadoDesde = agora;
+    if (modo != INDEPENDENTE && agora - desconectadoDesde > SEM_CENTRAL_MS) entrarModoIndependente();
+    return;
+  }
+  desconectadoDesde = 0;
+
+  // a central se manifestou: segue a central
+  if (novaMsgCentral) {
+    novaMsgCentral = false;
+    etapaSondagem = 0;
+    if (modo != CENTRAL) entrarModoCentral();
+  }
+
+  // partida em andamento sem jogo/tempo: a central caiu
+  if (modo == CENTRAL && jogoRodando && agora - ultimaMsgCentral > SEM_CENTRAL_MS) {
+    entrarModoIndependente();
+    return;
+  }
+
+  // etapa 1 sem resposta: sai e entra de novo para a central publicar jogo/modulos
+  if (etapaSondagem == 1 && agora - etapaDesde > ESCUTA_MS) {
+    client.publish("jogo/modulo/" MODULO_ID "/status", "OFFLINE", true);
+    client.publish("jogo/modulo/" MODULO_ID "/status", "ONLINE", true);
+    etapaSondagem = 2;
+    etapaDesde = agora;
+  }
+
+  // etapa 2 sem resposta: nao ha central, joga sozinho
+  if (etapaSondagem == 2 && agora - etapaDesde > ESPERA_RESPOSTA_MS) {
+    etapaSondagem = 0;
+    if (modo != INDEPENDENTE) entrarModoIndependente();
+  }
+
+  // esperando fora da partida sem noticias da central: reconfirma se ela ainda esta ligada
+  if (etapaSondagem == 0 && modo == CENTRAL && !jogoRodando && agora - ultimaMsgCentral > INTERVALO_SONDAGEM_MS) {
+    etapaSondagem = 1;
+    etapaDesde = agora;
+  }
 }
 
 // mantem Wi-Fi e MQTT ativos, tentando reconectar a cada 3 s sem travar o jogo
@@ -813,20 +996,20 @@ void nomeCelula(int coluna, int linha, char* out) {
   snprintf(out + 1, 3, "%d", coluna + 1);
 }
 
-// envia as 3 posicoes das bombas para a central distribuir como dicas
+// envia as 4 posicoes das bombas para a central distribuir como dicas
 void enviarDicasBombas() {
   dicasEnviadas = true;
   for (int i = 0; i < NUM_BOMBAS; i++) {
     char cel[4];
     nomeCelula(bombas[i].coluna, bombas[i].linha, cel);
-    if (MODO_TESTE) {
+    if (modo != CENTRAL) {
       char m[24];
       snprintf(m, sizeof(m), "dica: %s", cel);
       client.publish("jogo/modulo/" MODULO_ID "/teste", m);
     } else {
       client.publish("jogo/modulo/" MODULO_ID "/dica", cel);
     }
-    Serial.printf("[DICA] bomba %s%s\n", cel, MODO_TESTE ? " (teste, nao enviada a central)" : " -> central");
+    Serial.printf("[DICA] bomba %s%s\n", cel, modo != CENTRAL ? " (independente, nao enviada a central)" : " -> central");
   }
 }
 
@@ -856,6 +1039,7 @@ void atualizarEstado() {
   const char* mensagem = "";
   if (resultadoFinal == 1)      desejada = T_VITORIA;
   else if (resultadoFinal == 2) desejada = T_DERROTA;
+  else if (modo == DETECTANDO)  { desejada = T_ESPERA; mensagem = "PROCURANDO CENTRAL"; }
   else if (!jogoRodando)        { desejada = T_ESPERA; mensagem = "AGUARDANDO INICIO"; }
   else if (moduloResolvido)     desejada = T_LABIRINTO;
   else if (minhaVez)            desejada = T_LABIRINTO;
@@ -898,6 +1082,9 @@ void setup() {
   tela.init();
   tela.setRotation(3);
 
+  // cria o sprite do letreiro da dica (largura da tela x uma linha de texto)
+  letreiroCriado = (letreiro.createSprite(W, LETREIRO_ALTURA) != nullptr);
+
   // tela de carregamento
   tela.fillScreen(COR_FUNDO);
   tela.setTextColor(TFT_WHITE, COR_FUNDO);
@@ -937,26 +1124,26 @@ void setup() {
   if (WiFi.status() == WL_CONNECTED) conectarMqtt();
   ultimaTentativaMqtt = millis();
 
-  // no modo de teste comeca a jogar sem esperar a central
+  // independente obrigatorio ou sem Wi-Fi: joga sozinho; senao procura a central
   pinMode(BTN_NOVO_LABIRINTO, INPUT);
-  if (MODO_TESTE) {
-    Serial.println("*** MODO_TESTE ativo: central ignorada ***");
-    jogoRodando = true; minhaVez = true; novaPartida = true;
-  }
+  if (FORCAR_INDEPENDENTE || WiFi.status() != WL_CONNECTED) entrarModoIndependente();
+  else modo = DETECTANDO;
 }
 
 // laco principal: rede, estado da partida, leitura do sensor e fisica da bola
 void loop() {
   manterConexao();
+  gerenciarCentral();
 
-  // modo de teste: botao GPIO35 gera labirinto novo (com intervalo minimo de 500 ms)
+  // modo independente: botao GPIO35 gera labirinto novo (com intervalo minimo de 500 ms)
   static unsigned long ultimoBotao = 0;
-  if (MODO_TESTE && digitalRead(BTN_NOVO_LABIRINTO) == LOW && millis() - ultimoBotao > 500) {
+  if (modo == INDEPENDENTE && digitalRead(BTN_NOVO_LABIRINTO) == LOW && millis() - ultimoBotao > 500) {
     ultimoBotao = millis();
     novaPartida = true;
   }
 
   atualizarEstado();
+  atualizarLetreiro();
 
   // so processa o jogo durante a vez deste modulo e antes de resolver
   if (!(jogoRodando && minhaVez && !moduloResolvido)) {
