@@ -61,6 +61,9 @@ const float SINAL_Y = -1.0;
 // assistencia de curva em px/s (0 desliga; valores altos puxam a bola para aberturas vizinhas)
 const float ASSISTENCIA = 0.0;
 
+// imprime no Monitor Serial, a cada 250 ms, as leituras do sensor e o tempo do loop (diagnostico)
+const bool DEBUG_SENSOR = false;
+
 // instancias do display e do sensor de movimento
 TFT_eSPI tela = TFT_eSPI();
 Adafruit_MPU6050 mpu;
@@ -701,6 +704,13 @@ bool moverBola(float deslocX, float deslocY, float dt) {
 enum Tela { T_NENHUMA, T_ESPERA, T_LABIRINTO, T_VITORIA, T_DERROTA };
 Tela telaAtual = T_NENHUMA;
 
+// tempo que a dica fica na tela
+const unsigned long TEMPO_DICA_MS = 20000;
+
+// controle da dica exibida em tela cheia
+bool dicaNaTela = false;
+unsigned long inicioDicaMs = 0;
+
 // letreiro da dica: faixa de uma linha que rola o texto quando ele nao cabe na largura da tela
 TFT_eSprite letreiro = TFT_eSprite(&tela);
 const int LETREIRO_ALTURA = 9;
@@ -748,13 +758,152 @@ void desenharLetreiro() {
 
 // avanca o letreiro 1 px a cada LETREIRO_INTERVALO ms nas telas em que a dica aparece
 void atualizarLetreiro() {
-  bool visivel = grupoOrigemDica != 0 &&
+  bool visivel = grupoOrigemDica != 0 && !dicaNaTela &&
                  (telaAtual == T_ESPERA || (telaAtual == T_LABIRINTO && moduloResolvido));
   if (!visivel || !letreiroRola) return;
   if (millis() - letreiroUltimoPasso < LETREIRO_INTERVALO) return;
   letreiroUltimoPasso = millis();
   letreiroX++;
   desenharLetreiro();
+}
+
+// =====================================================
+// telas de dica recebidas de outros grupos (padrao do codigo comum)
+// =====================================================
+// a dica ocupa a tela inteira por TEMPO_DICA_MS e depois a tela anterior volta.
+// nunca aparece durante a jogada ativa do labirinto: fica pendente ate a vez acabar.
+// a tela do proprio G6 nao existe aqui, pois a central nao devolve a dica a origem.
+
+// letreiro da tela generica: texto em fonte 4 que rola quando nao cabe na largura
+TFT_eSprite letreiroDica = TFT_eSprite(&tela);
+const int LETREIRO_DICA_ALTURA = 26;
+const int LETREIRO_DICA_Y = 70;
+const unsigned long LETREIRO_DICA_INTERVALO = 30;
+bool letreiroDicaCriado = false;
+bool letreiroDicaRola = false;
+int letreiroDicaX = 0;
+unsigned long letreiroDicaPasso = 0;
+
+// desenha o texto da dica generica: centralizado se couber, deslocado em letreiroDicaX se precisar rolar
+void desenharTextoDica() {
+  // sem memoria para o sprite: escreve direto na tela, centralizado
+  if (!letreiroDicaCriado) {
+    letreiroDicaRola = false;
+    tela.setTextColor(TFT_GREEN, COR_FUNDO);
+    tela.drawCentreString(conteudoDica, W / 2, LETREIRO_DICA_Y, 4);
+    return;
+  }
+
+  // monta o quadro no sprite e envia de uma vez, evitando piscar
+  letreiroDica.fillSprite(COR_FUNDO);
+  letreiroDica.setTextDatum(TL_DATUM);
+  letreiroDica.setTextSize(1);
+  letreiroDica.setTextColor(TFT_GREEN, COR_FUNDO);
+  int largura = letreiroDica.textWidth(conteudoDica, 4);
+  letreiroDicaRola = largura > W - 8;
+  if (!letreiroDicaRola) {
+    letreiroDica.drawString(conteudoDica, (W - largura) / 2, 0, 4);
+  } else {
+    // desenha o texto duas vezes, separadas por 40 px, para a rolagem ser continua
+    int ciclo = largura + 40;
+    int x = -(letreiroDicaX % ciclo);
+    letreiroDica.drawString(conteudoDica, x, 0, 4);
+    letreiroDica.drawString(conteudoDica, x + ciclo, 0, 4);
+  }
+  letreiroDica.pushSprite(0, LETREIRO_DICA_Y);
+}
+
+// avanca o texto da dica generica 2 px a cada LETREIRO_DICA_INTERVALO ms
+void atualizarLetreiroDica() {
+  if (!dicaNaTela || grupoOrigemDica == 5 || !letreiroDicaRola) return;
+  if (millis() - letreiroDicaPasso < LETREIRO_DICA_INTERVALO) return;
+  letreiroDicaPasso = millis();
+  letreiroDicaX += 2;
+  desenharTextoDica();
+}
+
+// desenha a tela da dica conforme o grupo de origem
+void desenharDica() {
+  // as fontes numeradas usam escala 1; outras telas deixam a escala em 2 ou 3
+  tela.setTextSize(1);
+
+  switch (grupoOrigemDica) {
+    // radar do G5: payload "R1|..." com alvos no formato <id><E|A><xx><yy> em porcentagem
+    case 5: {
+      constexpr int HINT_RADAR_CX = 90;
+      constexpr int HINT_RADAR_CY = 67;
+      constexpr int HINT_RADAR_R = 60;
+      constexpr int HINT_TARGET_RADIUS = 4;
+
+      // fundo do radar: circulo, eixos e centro
+      tela.fillScreen(TFT_BLACK);
+      tela.setTextColor(TFT_YELLOW, TFT_BLACK);
+      tela.drawCentreString("DICA DO RADAR G5", 120, 3, 2);
+      tela.drawCircle(HINT_RADAR_CX, HINT_RADAR_CY, HINT_RADAR_R, TFT_WHITE);
+      tela.drawLine(HINT_RADAR_CX - HINT_RADAR_R, HINT_RADAR_CY,
+                    HINT_RADAR_CX + HINT_RADAR_R, HINT_RADAR_CY, TFT_DARKGREY);
+      tela.drawLine(HINT_RADAR_CX, HINT_RADAR_CY - HINT_RADAR_R,
+                    HINT_RADAR_CX, HINT_RADAR_CY + HINT_RADAR_R, TFT_DARKGREY);
+      tela.fillCircle(HINT_RADAR_CX, HINT_RADAR_CY, 3, TFT_CYAN);
+
+      // copia o payload para separar os campos sem alterar a dica original
+      char payload[64];
+      strncpy(payload, conteudoDica, sizeof(payload) - 1);
+      payload[sizeof(payload) - 1] = '\0';
+      char* save = nullptr;
+      char* token = strtok_r(payload, "|", &save);
+      if (token == nullptr || strcmp(token, "R1") != 0) {
+        tela.setTextColor(TFT_RED, TFT_BLACK);
+        tela.drawCentreString("DICA G5 INDISPONIVEL", 120, 60, 2);
+        break;
+      }
+
+      // desenha cada alvo valido; descarta campos fora do formato
+      while ((token = strtok_r(nullptr, "|", &save)) != nullptr) {
+        if (strlen(token) != 6 || token[0] < '0' || token[0] > '9' ||
+            (token[1] != 'E' && token[1] != 'A') ||
+            token[2] < '0' || token[2] > '9' || token[3] < '0' || token[3] > '9' ||
+            token[4] < '0' || token[4] > '9' || token[5] < '0' || token[5] > '9') continue;
+
+        // converte a porcentagem (00-99) em pixel dentro do quadrado que envolve o radar
+        const int xPercent = (token[2] - '0') * 10 + token[3] - '0';
+        const int yPercent = (token[4] - '0') * 10 + token[5] - '0';
+        const int x = HINT_RADAR_CX - HINT_RADAR_R + (xPercent * 2 * HINT_RADAR_R) / 99;
+        const int y = HINT_RADAR_CY - HINT_RADAR_R + (yPercent * 2 * HINT_RADAR_R) / 99;
+        if (token[1] == 'E') {
+          tela.drawCircle(x, y, HINT_TARGET_RADIUS, TFT_RED);
+          tela.drawPixel(x, y, TFT_RED);
+        } else {
+          tela.fillCircle(x, y, HINT_TARGET_RADIUS, TFT_CYAN);
+        }
+      }
+
+      // legenda dos alvos
+      tela.setTextColor(TFT_DARKGREY, TFT_BLACK);
+      tela.drawString("INIMIGO", 8, 126, 1);
+      tela.drawCircle(4, 130, 3, TFT_RED);
+      tela.setTextColor(TFT_CYAN, TFT_BLACK);
+      tela.drawString("ALIADO", 175, 126, 1);
+      tela.fillCircle(170, 130, 3, TFT_CYAN);
+      break;
+    }
+
+    // demais grupos: titulo, origem e o texto da dica (rolando se for longo)
+    default: {
+      tela.fillScreen(TFT_BLACK);
+      tela.setTextColor(TFT_YELLOW, TFT_BLACK);
+      tela.drawCentreString("DICA RECEBIDA", 120, 10, 2);
+
+      char origem[20];
+      snprintf(origem, sizeof(origem), "De: Grupo %d", grupoOrigemDica);
+      tela.setTextColor(TFT_CYAN, TFT_BLACK);
+      tela.drawCentreString(origem, 120, 35, 2);
+
+      letreiroDicaX = 0;
+      desenharTextoDica();
+      break;
+    }
+  }
 }
 
 // tela de espera com titulo, mensagem, serial, conexao e ultima dica
@@ -972,12 +1121,15 @@ void gerenciarCentral() {
   }
 }
 
-// mantem Wi-Fi e MQTT ativos, tentando reconectar a cada 3 s sem travar o jogo
+// mantem Wi-Fi e MQTT ativos; cada tentativa de conexao pode travar o loop por alguns segundos,
+// entao durante a jogada as tentativas ficam espacadas (30 s) para a bola nao engasgar
 void manterConexao() {
   static bool estavaConectado = false;
   bool conectado = (WiFi.status() == WL_CONNECTED) && client.connected();
+  bool jogando = jogoRodando && minhaVez && !moduloResolvido;
+  unsigned long intervalo = jogando ? 30000 : 3000;
 
-  if (!conectado && WiFi.status() == WL_CONNECTED && millis() - ultimaTentativaMqtt > 3000) {
+  if (!conectado && WiFi.status() == WL_CONNECTED && millis() - ultimaTentativaMqtt > intervalo) {
     ultimaTentativaMqtt = millis();
     conectado = conectarMqtt();
   }
@@ -1013,6 +1165,37 @@ void enviarDicasBombas() {
   }
 }
 
+// configura o MPU6050 no I2C (SDA 21, SCL 22); retorna false se o sensor nao responder
+bool iniciarSensor() {
+  Wire.begin(21, 22);
+  if (!mpu.begin()) return false;
+  // faixas do acelerometro e giroscopio e filtro passa-baixa interno
+  mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
+  mpu.setGyroRange(MPU6050_RANGE_500_DEG);
+  mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+  return true;
+}
+
+// leituras identicas seguidas indicam que o I2C parou (mau contato); reinicia o sensor
+// um sensor real sempre tem um pouco de ruido, entao valores exatamente iguais nao acontecem
+const int LEITURAS_CONGELADAS = 100;
+int sensorReinicios = 0;
+
+void vigiarSensor(const sensors_event_t& a) {
+  static float ultX = 0, ultY = 0, ultZ = 0;
+  static int repetidas = 0;
+  if (a.acceleration.x == ultX && a.acceleration.y == ultY && a.acceleration.z == ultZ) repetidas++;
+  else repetidas = 0;
+  ultX = a.acceleration.x; ultY = a.acceleration.y; ultZ = a.acceleration.z;
+
+  if (repetidas < LEITURAS_CONGELADAS) return;
+  repetidas = 0;
+  sensorReinicios++;
+  Serial.printf("[SENSOR] leituras congeladas: reiniciando o MPU6050 (vez %d)\n", sensorReinicios);
+  Wire.end();
+  if (!iniciarSensor()) Serial.println("[SENSOR] MPU6050 nao respondeu; nova tentativa em seguida");
+}
+
 // reinicia a media de calibracao do sensor
 void iniciarCalibracao() {
   calibrado = false;
@@ -1045,8 +1228,15 @@ void atualizarEstado() {
   else if (minhaVez)            desejada = T_LABIRINTO;
   else                          { desejada = T_ESPERA; mensagem = "AGUARDE SUA VEZ"; }
 
-  // redesenha apenas quando a tela muda ou a tela de espera precisa ser atualizada
-  if (desejada != telaAtual || (precisaRedesenhar && desejada == T_ESPERA)) {
+  // a vez do labirinto comecou com uma dica na tela: a dica sai para o jogo aparecer
+  bool vaiJogar = (desejada == T_LABIRINTO && !moduloResolvido);
+  if (dicaNaTela && vaiJogar) {
+    dicaNaTela = false;
+    telaAtual = T_NENHUMA;
+  }
+
+  // redesenha apenas quando a tela muda ou a tela de espera precisa ser atualizada (nunca por cima da dica)
+  if (!dicaNaTela && (desejada != telaAtual || (precisaRedesenhar && desejada == T_ESPERA))) {
     if (desejada == T_ESPERA) desenharEspera(mensagem);
     else if (desejada == T_VITORIA) desenharFim(true);
     else if (desejada == T_DERROTA) desenharFim(false);
@@ -1064,12 +1254,19 @@ void atualizarEstado() {
   }
   precisaRedesenhar = false;
 
-  // exibe uma dica recem-chegada fora da jogada ativa
-  if (temDicaNova) {
+  // dica nova: mostra em tela cheia, exceto durante a jogada (fica pendente ate a vez acabar)
+  if (temDicaNova && !vaiJogar) {
     temDicaNova = false;
     Serial.printf("Dica recebida de G%d: %s\n", grupoOrigemDica, conteudoDica);
-    if (telaAtual == T_ESPERA) desenharEspera(mensagem);
-    else if (telaAtual == T_LABIRINTO && moduloResolvido) desenharDicaNoTopo();
+    dicaNaTela = true;
+    inicioDicaMs = millis();
+    desenharDica();
+  }
+
+  // fim do tempo da dica: forca o redesenho da tela anterior
+  if (dicaNaTela && millis() - inicioDicaMs >= TEMPO_DICA_MS) {
+    dicaNaTela = false;
+    telaAtual = T_NENHUMA;
   }
 }
 
@@ -1084,6 +1281,7 @@ void setup() {
 
   // cria o sprite do letreiro da dica (largura da tela x uma linha de texto)
   letreiroCriado = (letreiro.createSprite(W, LETREIRO_ALTURA) != nullptr);
+  letreiroDicaCriado = (letreiroDica.createSprite(W, LETREIRO_DICA_ALTURA) != nullptr);
 
   // tela de carregamento
   tela.fillScreen(COR_FUNDO);
@@ -1093,8 +1291,7 @@ void setup() {
   tela.drawString("Conectando...", W / 2, H / 2);
 
   // inicializa o MPU6050 no I2C (SDA 21, SCL 22) e trava com aviso se nao encontrar
-  Wire.begin(21, 22);
-  if (!mpu.begin()) {
+  if (!iniciarSensor()) {
     Serial.println("MPU6050 nao encontrado!");
     tela.fillScreen(COR_FUNDO);
     tela.setTextColor(TFT_RED, COR_FUNDO);
@@ -1102,10 +1299,6 @@ void setup() {
     tela.drawString("encontrado!", W / 2, H / 2 + 12);
     while (true) delay(500);
   }
-  // faixas do acelerometro e giroscopio e filtro passa-baixa interno
-  mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
-  mpu.setGyroRange(MPU6050_RANGE_500_DEG);
-  mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
 
   // semente aleatoria a partir do gerador de hardware do ESP32
   randomSeed(esp_random());
@@ -1120,6 +1313,8 @@ void setup() {
 
   // configura o broker e tenta a primeira conexao MQTT
   client.setServer(MQTT_BROKER, MQTT_PORT);
+  // limita a espera pela resposta do broker (padrao da biblioteca e 15 s)
+  client.setSocketTimeout(2);
   client.setCallback(callbackMqtt);
   if (WiFi.status() == WL_CONNECTED) conectarMqtt();
   ultimaTentativaMqtt = millis();
@@ -1144,6 +1339,7 @@ void loop() {
 
   atualizarEstado();
   atualizarLetreiro();
+  atualizarLetreiroDica();
 
   // so processa o jogo durante a vez deste modulo e antes de resolver
   if (!(jogoRodando && minhaVez && !moduloResolvido)) {
@@ -1154,6 +1350,7 @@ void loop() {
   // leitura do acelerometro
   sensors_event_t a, g, temp;
   mpu.getEvent(&a, &g, &temp);
+  vigiarSensor(a);
 
   // intervalo desde o ultimo quadro, limitado para evitar saltos
   unsigned long agora = millis();
@@ -1203,6 +1400,21 @@ void loop() {
   // zera velocidades residuais quando nao ha inclinacao
   if (alvoX == 0 && fabs(velX) < 1.0f) velX = 0;
   if (alvoY == 0 && fabs(velY) < 1.0f) velY = 0;
+
+  // diagnostico: maior intervalo entre quadros, aceleracao bruta, inclinacao e velocidade
+  if (DEBUG_SENSOR) {
+    static unsigned long ultimoPrint = 0, ultimoQuadro = 0, maiorIntervalo = 0;
+    unsigned long intervaloQuadro = agora - ultimoQuadro;
+    ultimoQuadro = agora;
+    if (intervaloQuadro > maiorIntervalo) maiorIntervalo = intervaloQuadro;
+    if (agora - ultimoPrint >= 250) {
+      ultimoPrint = agora;
+      Serial.printf("[SENSOR] loop max %lu ms | acel x=%.2f y=%.2f z=%.2f | incl X=%.2f Y=%.2f | vel X=%.0f Y=%.0f | mqtt=%d\n",
+                    maiorIntervalo, a.acceleration.x, a.acceleration.y, a.acceleration.z,
+                    inclinacaoX, inclinacaoY, velX, velY, client.connected());
+      maiorIntervalo = 0;
+    }
+  }
 
   int antigoX = roundf(bolaX), antigoY = roundf(bolaY);
 
